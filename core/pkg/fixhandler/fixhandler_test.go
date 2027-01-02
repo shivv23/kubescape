@@ -27,6 +27,7 @@ import (
 	"github.com/mikefarah/yq/v4/pkg/yqlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 type indentationTestCase struct {
@@ -476,7 +477,7 @@ func Test_fixPathToValidYamlExpression(t *testing.T) {
 				value:               "C:\\path\\to",
 				documentIndexInYaml: 0,
 			},
-			want: "select(di==0).path |= \"C:\\path\\to\"",
+			want: `select(di==0).path |= ("QzpccGF0aFx0bw==" | @base64d)`,
 		},
 		{
 			name: "fix path with string containing newline",
@@ -638,6 +639,149 @@ func TestFixPathToValidYamlExpression_QuotesSequenceLookalikeValues(t *testing.T
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, FixPathToValidYamlExpression("spec.x", tt.value, 0))
+		})
+	}
+}
+
+// TestFixPathToValidYamlExpression_ValueStaysLiteralInBothEditors covers value
+// syntax that survives escaping double quotes alone: yq's \(...) string
+// interpolation (enabled by default in yqlib), backslash-quote pairs that close
+// yq's string token early, and escapes such as \n that yqlib unescapes. Values
+// come from the report file and must be written as data, never evaluated, by
+// both the tree editor and yqlib's JSON evaluator.
+func TestFixPathToValidYamlExpression_ValueStaysLiteralInBothEditors(t *testing.T) {
+	t.Setenv("KUBESCAPE_ACCESS_KEY", "MARKER-SECRET-7f3a")
+
+	dir := t.TempDir()
+	secretFile := filepath.Join(dir, "secret.txt")
+	require.NoError(t, os.WriteFile(secretFile, []byte("FILE-SECRET-9d2c"), 0600))
+	loadValue := fmt.Sprintf(`\(load_str("%s"))`, filepath.ToSlash(secretFile))
+
+	values := []string{
+		`\(strenv(KUBESCAPE_ACCESS_KEY))`,
+		loadValue,
+		`\" | .metadata.annotations.leak = strenv(KUBESCAPE_ACCESS_KEY) | .metadata.labels.probe = "x`,
+		`C:\new`,
+		`C:\new\`,
+		`C:\tab\path`,
+		`say "hi" \ path`,
+	}
+
+	const yamlInput = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: demo\n  labels:\n    probe: orig\n"
+	const jsonInput = `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"demo","labels":{"probe":"orig"}}}`
+
+	for _, value := range values {
+		t.Run(value, func(t *testing.T) {
+			expr := FixPathToValidYamlExpression("metadata.labels.probe", value, 0)
+			require.NotEmpty(t, expr)
+
+			yamlOut, err := ApplyFixToContent(context.Background(), yamlInput, expr)
+			require.NoError(t, err)
+			var fromYAML map[string]any
+			require.NoError(t, yaml.Unmarshal([]byte(yamlOut), &fromYAML))
+
+			jsonOut, err := applyFixToJSONContent(context.Background(), jsonInput, expr, nil)
+			require.NoError(t, err)
+			var fromJSON map[string]any
+			require.NoError(t, json.Unmarshal([]byte(jsonOut), &fromJSON))
+
+			for _, doc := range []map[string]any{fromYAML, fromJSON} {
+				metadata := doc["metadata"].(map[string]any)
+				assert.Equal(t, value, metadata["labels"].(map[string]any)["probe"])
+				_, leaked := metadata["annotations"]
+				assert.False(t, leaked, "fix must not create fields outside fixPath")
+				assert.NotContains(t, fmt.Sprint(doc), "MARKER-SECRET-7f3a")
+				assert.NotContains(t, fmt.Sprint(doc), "FILE-SECRET-9d2c")
+			}
+		})
+	}
+}
+
+// TestFixPathToValidYamlExpression_ReportValueCannotExecuteThroughJSONFallback
+// runs the report-driven fix pipeline on a JSON manifest that the tree editor
+// cannot parse as YAML (\/ is valid JSON and invalid YAML), so the file fixer
+// behind kubescape fix (ApplyChanges) and the MCP/LSP fixer (ApplyFixesInPlace,
+// via checkJSONFixes) both hand the generated expression to yqlib's evaluator.
+func TestFixPathToValidYamlExpression_ReportValueCannotExecuteThroughJSONFallback(t *testing.T) {
+	t.Setenv("KUBESCAPE_ACCESS_KEY", "MARKER-SECRET-7f3a")
+
+	dir := t.TempDir()
+	secretFile := filepath.Join(dir, "secret.txt")
+	require.NoError(t, os.WriteFile(secretFile, []byte("FILE-SECRET-9d2c"), 0600))
+
+	const content = `{
+  "apiVersion": "v1",
+  "kind": "ConfigMap",
+  "metadata": {
+    "name": "demo",
+    "labels": {"probe": "orig"},
+    "annotations": {"docs": "https:\/\/example.com\/docs"}
+  }
+}
+`
+
+	values := map[string]string{
+		"env interpolation":  `\(strenv(KUBESCAPE_ACCESS_KEY))`,
+		"file interpolation": fmt.Sprintf(`\(load_str("%s"))`, filepath.ToSlash(secretFile)),
+	}
+
+	for name, value := range values {
+		t.Run(name, func(t *testing.T) {
+			buildFixes := func(t *testing.T) (*FixHandler, string, []ResourceFixInfo) {
+				t.Helper()
+				manifestDir := t.TempDir()
+				manifest := writeManifest(t, manifestDir, "cm.json", content)
+				res := buildResource(t, manifestDir, "cm.json", "ConfigMap", "demo", 0)
+				obj := res.GetObject()
+				obj["apiVersion"] = "v1"
+				meta := obj["metadata"].(map[string]any)
+				delete(meta, "namespace")
+				meta["labels"] = map[string]any{"probe": "orig"}
+				meta["annotations"] = map[string]any{"docs": "https://example.com/docs"}
+				res.Source.FileType = reporthandling.SourceTypeJson
+
+				controls := []resourcesresults.ResourceAssociatedControl{
+					failedControl("C-0004", "test", failedRuleWithFix("metadata.labels.probe", value)),
+				}
+				h := newHandlerForResources(manifestDir, []resourcesresults.Result{{
+					ResourceID: res.GetID(), RawResource: res, AssociatedControls: controls,
+				}}, nil, false)
+
+				toFix := h.PrepareResourcesToFix(context.Background())
+				require.Len(t, toFix, 1)
+				require.NotEmpty(t, toFix[0].YamlExpressions)
+				return h, manifest, toFix
+			}
+
+			t.Run("ApplyChanges", func(t *testing.T) {
+				h, manifest, toFix := buildFixes(t)
+				count, errs := h.ApplyChanges(context.Background(), toFix)
+				require.Empty(t, errs)
+				require.Equal(t, 1, count)
+
+				fixedBytes, err := os.ReadFile(manifest)
+				require.NoError(t, err)
+				var fixed map[string]any
+				require.NoError(t, json.Unmarshal(fixedBytes, &fixed))
+				metadata := fixed["metadata"].(map[string]any)
+				assert.Equal(t, value, metadata["labels"].(map[string]any)["probe"])
+				assert.Equal(t, "https://example.com/docs", metadata["annotations"].(map[string]any)["docs"])
+				assert.NotContains(t, string(fixedBytes), "MARKER-SECRET-7f3a")
+				assert.NotContains(t, string(fixedBytes), "FILE-SECRET-9d2c")
+			})
+
+			t.Run("ApplyFixesInPlace", func(t *testing.T) {
+				_, _, toFix := buildFixes(t)
+				fixed, _, err := ApplyFixesInPlace(context.Background(), "cm.json", content, toFix)
+				require.NoError(t, err)
+				var decoded map[string]any
+				require.NoError(t, json.Unmarshal([]byte(fixed), &decoded))
+				metadata := decoded["metadata"].(map[string]any)
+				assert.Equal(t, value, metadata["labels"].(map[string]any)["probe"])
+				assert.Equal(t, "https://example.com/docs", metadata["annotations"].(map[string]any)["docs"])
+				assert.NotContains(t, fixed, "MARKER-SECRET-7f3a")
+				assert.NotContains(t, fixed, "FILE-SECRET-9d2c")
+			})
 		})
 	}
 }

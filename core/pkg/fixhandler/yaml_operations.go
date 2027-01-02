@@ -182,8 +182,8 @@ func parseYAMLPath(path string) ([]yamlPathPart, error) {
 	return parts, nil
 }
 
-// The expression builder escapes only double quotes. In particular, \n in
-// an expression string denotes a backslash followed by n, not a newline.
+// Values containing a backslash reach the parser as a base64 literal, so plain
+// quoted values only escape double quotes and \" is the sole escape here.
 func isYAMLBoolean(s string) bool {
 	switch s {
 	case "true", "false", "True", "False", "TRUE", "FALSE":

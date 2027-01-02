@@ -2965,20 +2965,22 @@ func FixPathToValidYamlExpression(fixPath, value string, documentIndexInYaml int
 		isStringValue = false
 	}
 
-	// Strings should be quoted. Escape only `"` — yq's expression lexer
-	// (lexer_participle.go stringValue) unescapes \" and nothing else, so any
-	// other Go-style escape would be written to the file literally.
-	//
-	// Do not quote if the value is meant to be a YAML sequence — but only when
-	// it really is one. Looking at the brackets alone is not enough: yq reads
-	// `[strenv(SECRET)]` as a collect operator around a function call, and
-	// `[] | (...) | [1]` as a pipeline, so both would evaluate rather than land
-	// as a literal sequence. Anything that is not a sequence of plain scalars
-	// is quoted like any other string value.
+	// Strings should be quoted. Escape `"` - when the value has no backslash,
+	// every \" is an escaped quote inside yq's string token and nothing else
+	// can start an escape or \(...) interpolation. Do not quote if the value
+	// is meant to be a YAML sequence - but only when it really is one. Looking
+	// at the brackets alone is not enough: yq reads `[strenv(SECRET)]` as a
+	// collect operator around a function call, and `[] | (...) | [1]` as a
+	// pipeline, so both would evaluate rather than land as a literal sequence.
+	// Anything that is not a sequence of plain scalars is quoted like any other
+	// string value.
 	if isStringValue && !safeSequenceValue.MatchString(value) {
-		// An odd run of trailing backslashes escapes the closing quote.
-		// Use a literal decode expression understood by both fix editors.
-		if (len(value)-len(strings.TrimRight(value, `\`)))%2 != 0 {
+		// yqlib unescapes \n, \t, \\ and \" before evaluating \(...) string
+		// interpolation in double-quoted strings (lexer_participle.go
+		// stringValue), and a backslash before an escaped quote can end the
+		// token early. Route any value containing a backslash through base64,
+		// which both the tree editor and yqlib decode to the literal bytes.
+		if strings.Contains(value, `\`) {
 			value = fmt.Sprintf(`("%s" | @base64d)`, base64.StdEncoding.EncodeToString([]byte(value)))
 		} else {
 			value = `"` + strings.ReplaceAll(value, `"`, `\"`) + `"`
